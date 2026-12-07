@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Wait for SystemsLab experiments to finish, within a time budget.
+
+usage: sl-wait [--budget SECONDS] [--interval SECONDS] [--context CTX] [ID ...]
+
+Prints one line whenever a job of a watched experiment changes state, and for
+a queued experiment its position in the queue. Exits:
+
+  0  every experiment ended in `success`
+  1  every experiment ended, and at least one did not succeed
+  3  the budget ran out first; the experiments keep running, run it again
+  2  usage or CLI error
+
+The default budget (540 s) stays under the 10-minute limit some agent tools
+put on one command. For a longer wait, run it in the background or call it
+again rather than putting a `sleep` in front of a status command. A fetch that fails or returns no state
+is reported and retried: it is not a terminal state.
+"""
+
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sl_common as sl  # noqa: E402
+
+
+def snapshot(exp_id):
+    exp = sl.experiment(exp_id)
+    jobs = {j["name"]: j.get("state", "?") for j in exp.get("jobs", [])}
+    return exp.get("state"), exp.get("name", ""), jobs
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("ids", nargs="*", help="experiment ids")
+    ap.add_argument("--context", help="watch every experiment in this context")
+    ap.add_argument("--budget", type=float, default=540.0)
+    ap.add_argument("--interval", type=float, default=15.0)
+    args = ap.parse_args()
+
+    sl.announce_instance("sl-wait")
+    ids = list(args.ids)
+    try:
+        if args.context:
+            ids += sl.context_experiment_ids(args.context)
+    except sl.CliError as e:
+        print(f"sl-wait: {e}", file=sys.stderr)
+        return 2
+    ids = list(dict.fromkeys(ids))  # an id given twice is watched once
+    if not ids:
+        print("sl-wait: no experiments given", file=sys.stderr)
+        return 2
+
+    deadline = time.monotonic() + args.budget
+    last = {}
+    final = {}
+    while True:
+        queued = None
+        out_of_time = False
+        for exp_id in ids:
+            if exp_id in final:
+                continue
+            if exp_id in last and time.monotonic() > deadline:
+                out_of_time = True
+                break
+            try:
+                state, name, jobs = snapshot(exp_id)
+            except sl.CliError as e:
+                if " 400 " in str(e) or " 404 " in str(e):
+                    print(f"{exp_id}: not found on this instance ({e}). Check the id, "
+                          "and that SYSTEMSLAB_URL names the instance it was "
+                          "submitted to.", file=sys.stderr)
+                    return 2
+                print(f"{exp_id}: fetch failed, retrying: {e}", file=sys.stderr)
+                continue
+            if not state:
+                print(f"{exp_id}: no state in the response, retrying", file=sys.stderr)
+                continue
+            view = (state, tuple(sorted(jobs.items())))
+            if last.get(exp_id) != view:
+                job_text = " ".join(f"{k}={v}" for k, v in sorted(jobs.items()))
+                print(f"{exp_id} {name}: {state} [{job_text}]", flush=True)
+                last[exp_id] = view
+            if state in sl.TERMINAL:
+                final[exp_id] = state
+            elif all(v in ("unscheduled", "?") for v in jobs.values()):
+                if queued is None:
+                    queued = sl.queue_ids()
+                if exp_id in queued:
+                    pos = queued.index(exp_id) + 1
+                    print(f"{exp_id}: queued, position {pos} of {len(queued)}", flush=True)
+        if len(final) == len(ids):
+            break
+        if out_of_time or time.monotonic() + args.interval > deadline:
+            left = [i for i in ids if i not in final]
+            print(f"sl-wait: budget spent; still running: {' '.join(left)}", flush=True)
+            return 3
+        time.sleep(args.interval)
+
+    bad = {k: v for k, v in final.items() if v != "success"}
+    for k, v in sorted(bad.items()):
+        print(f"{k}: ended {v}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

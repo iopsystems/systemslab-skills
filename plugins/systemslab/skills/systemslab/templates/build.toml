@@ -1,0 +1,49 @@
+# Build once from a source archive staged on the context; upload the binary.
+# Then copy the binary to the context and run arms from it with
+# run-from-build.toml:
+#
+#   sl-study new study/ --name <name> --description-file desc.md --src <repo>
+#   BUILD=$(systemslab submit build.toml --context "$CTX" -p SRC=src-<sha12>.tgz \
+#           --output-format short)
+#   systemslab experiment monitor "$BUILD"
+#   ART=$(systemslab artifact list --experiment "$BUILD" -f id -f name -H -A | awk '/bench-/ {print $1}')
+#   systemslab artifact download --artifact "$ART" -o bench-src-<sha12>.tgz.bin
+#   systemslab artifact upload bench-src-<sha12>.tgz.bin --context "$CTX"
+#   sl-study submit study/ run-from-build.toml arms.json -p SRC=src-<sha12>.tgz --reps 3
+#
+# The binary is named after the source archive, so a run cannot pick up a
+# binary built from other source, and a second copy of one build fails at
+# fetch time (two artifacts with one name) instead of being chosen silently.
+name = "build-{SRC}"
+
+[params]
+SRC = "src-unset.tgz"
+
+[[jobs]]
+name = "build"
+tags = ["<tag>"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the source"
+name = "{SRC}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "build"
+run = '''
+set -o pipefail
+mkdir src
+tar xzf src.tgz -C src
+cd src
+cargo build --release 2>&1 | tail -40
+cp target/release/bench ../bench-{SRC}.bin
+cd ..
+sha256sum bench-{SRC}.bin
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload the binary"
+path = "bench-{SRC}.bin"

@@ -1,0 +1,98 @@
+# A server job and a client job that meet at barriers. The client reaches
+# `done` last, so any earlier failure leaves it unreached and the server is
+# released when the client's run ends.
+#
+#   systemslab submit client-server.toml --context "$CTX" -p CONNS=64
+name = "client-server-c{CONNS}"
+
+[params]
+CONNS = "64"
+PORT = "7000"
+
+[[jobs]]
+name = "server"
+tags = ["<server tag>"]
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "start the server"
+background = true
+run = './server --listen 0.0.0.0:{PORT} > server.log 2>&1'
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "wait until the server accepts connections"
+run = '''
+for i in $(seq 1 120); do
+  if (exec 3<>/dev/tcp/127.0.0.1/{PORT}) 2>/dev/null; then echo "up after ${i}s"; exit 0; fi
+  if ! pgrep -x server >/dev/null; then echo "server exited"; tail -50 server.log; exit 1; fi
+  sleep 1
+done
+echo "server not listening after 120 s"; tail -50 server.log; exit 1
+'''
+
+[[jobs.steps]]
+uses = "systemslab/barrier"
+label = "server ready"
+name = "server-ready"
+timeout = 1800
+
+[[jobs.steps]]
+uses = "systemslab/barrier"
+label = "client done"
+name = "done"
+timeout = 7200
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "upload server log"
+run = 'gzip -k server.log'
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+path = "server.log.gz"
+label = "upload server log"
+
+[[jobs]]
+name = "client"
+tags = ["<client tag>"]
+
+[[jobs.steps]]
+uses = "systemslab/barrier"
+label = "server ready"
+name = "server-ready"
+timeout = 1800
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "run the client"
+run = '''
+set +e
+mkdir -p out
+echo 1 > out/status
+{
+  timeout --kill-after=60 3600 ./client --target "$SERVER_ADDR:{PORT}" --connections {CONNS} > out/client.txt
+  echo $? > out/status
+} 2>&1 | tee out/client.log
+if [ "$(cat out/status)" = 0 ]; then
+  echo "RESULT conns={CONNS} tput=$(awk '/throughput/ {print $2}' out/client.txt)"
+fi
+tar czf client-c{CONNS}.tgz out
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload client results"
+path = "client-c{CONNS}.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the client's status"
+run = 'rc=$(cat out/status); echo "client exited $rc"; exit "$rc"'
+
+[[jobs.steps]]
+uses = "systemslab/barrier"
+label = "client done"
+name = "done"
+timeout = 7200

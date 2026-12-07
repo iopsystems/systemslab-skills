@@ -1,0 +1,55 @@
+# Run one arm from a binary copied to the context (see build.toml).
+#
+#   sl-study submit study/ run-from-build.toml arms.json -p SRC=src-<sha12>.tgz --reps 3
+#
+# arms.json: [{"label": "baseline", "LABEL": "baseline", "FLAGS": ""},
+#             {"label": "baseline-again", "LABEL": "baseline-again", "FLAGS": ""},
+#             {"label": "candidate", "LABEL": "candidate", "FLAGS": "--new-path"}]
+#
+# LABEL names the experiment, so baseline and baseline-again stay apart when
+# results are collected by context instead of from the study ledger.
+name = "run-{LABEL}"
+
+[params]
+SRC = "src-unset.tgz"
+LABEL = "baseline"
+FLAGS = ""
+
+[[jobs]]
+name = "run"
+tags = ["<tag>"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the binary"
+name = "bench-{SRC}.bin"
+path = "bench"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "run {LABEL}"
+run = '''
+chmod +x bench
+sha256sum bench
+set +e
+mkdir -p out
+echo 1 > out/status
+echo "-- start {LABEL} $(date -u +%FT%TZ)"
+{ timeout --kill-after=60 3600 ./bench {FLAGS} > out/bench.txt; echo $? > out/status; } 2>&1 | tee out/run.log
+if [ "$(cat out/status)" = 0 ]; then
+  echo "RESULT arm={LABEL} tput=$(awk '/throughput/ {print $2}' out/bench.txt)"
+fi
+echo "-- end {LABEL} $(date -u +%FT%TZ) status $(cat out/status)"
+tar czf out-{LABEL}.tgz out
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "out-{LABEL}.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the run's status"
+run = 'rc=$(cat out/status); echo "run exited $rc"; exit "$rc"'

@@ -1,0 +1,8 @@
+{
+  "name": "systemslab",
+  "description": "Skills for running work on SystemsLab: writing and checking specs, running studies of several arms, and reading metrics, with helper scripts for waiting, submitting and collecting results.",
+  "author": {
+    "name": "IOP Systems"
+  },
+  "repository": "https://github.com/iopsystems/systemslab-skills"
+}

@@ -1,0 +1,14 @@
+{
+  "name": "systemslab",
+  "description": "Agent skills for SystemsLab users.",
+  "owner": {
+    "name": "IOP Systems"
+  },
+  "plugins": [
+    {
+      "name": "systemslab",
+      "source": "./plugins/systemslab",
+      "description": "Write, check, submit and wait on SystemsLab experiments; run studies of several arms with a noise floor; read recorded metrics and profile inside jobs."
+    }
+  ]
+}

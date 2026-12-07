@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Check a SystemsLab spec before submitting it.
+
+usage: sl-preflight SPEC [-p KEY=VALUE ...]
+
+Renders the spec with `systemslab evaluate` (pin every [matrix] axis with -p),
+then checks the rendered experiment:
+
+  error    a bash shell step that `bash -n` rejects
+  error    a barrier name only one job uses, where that job has one replica
+           (the jobs never meet)
+  error    two or more jobs, or replicas of one job, that each require the
+           same `host:` tag (one host cannot hold two jobs of one experiment)
+  warning  `{{` in a shell step (the interpolator does not unescape it)
+  warning  `{NAME}` left in a shell step, not preceded by `$` (an undeclared
+           or misspelled parameter, or an awk block; check which)
+  warning  an upload step with `name` (it renames the artifact)
+  warning  a deprecated action name (`upload_artifact`, `write_file`)
+  info     a barrier without `timeout` (it waits until released, or until a
+           peer's run ends)
+
+Exits 1 if there is any error, 0 otherwise. Each warning names the job and
+step; read it and decide whether it applies.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sl_common as sl  # noqa: E402
+
+SHELL_ACTIONS = {"shell", "systemslab/shell", "bash"}
+BASH_SHELLS = {"bash", "/bin/bash", "/usr/bin/bash"}
+DEPRECATED = {"upload_artifact": "systemslab/upload-artifact",
+              "write_file": "systemslab/write-file"}
+LEFTOVER = re.compile(r"(?<![$\w{])\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def action_of(step):
+    return step.get("uses") or step.get("type") or ""
+
+
+def args_of(step):
+    merged = {k: v for k, v in step.items() if k not in ("uses", "type", "with")}
+    merged.update(step.get("with") or {})
+    return merged
+
+
+def step_label(job, index, step):
+    label = step.get("label") or step.get("id")
+    return f"job {job} step {index}" + (f" ({label})" if label else "")
+
+
+def bash_n(script):
+    proc = subprocess.run(["bash", "-n"], input=script, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return proc.returncode, proc.stderr.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("spec")
+    ap.add_argument("-p", "--param", action="append", default=[])
+    args = ap.parse_args()
+
+    sl.announce_instance("sl-preflight")
+    cli = ["evaluate", args.spec]
+    for p in args.param:
+        cli += ["-p", p]
+    cli_notes = []
+    try:
+        rendered = json.loads(sl.run(cli, stderr_sink=cli_notes))
+    except sl.CliError as e:
+        print(f"error: {e}")
+        if "matrix" in str(e):
+            print("hint: pin every [matrix] axis with -p KEY=VALUE to render one variant")
+        return 1
+    except ValueError:
+        print("error: `systemslab evaluate` did not print JSON")
+        return 1
+
+    errors, warnings, infos = [], [], []
+    for note in cli_notes:
+        warnings.append(f"evaluate: {note.removeprefix('warning: ') if hasattr(note, 'removeprefix') else note}")
+    barriers = {}
+    host_users = {}  # host:<name> tag -> [(job, replicas)]
+    replicas = {}
+    for job, spec in (rendered.get("jobs") or {}).items():
+        tags = (spec.get("host") or {}).get("tags") or []
+        try:
+            replicas[job] = int(spec.get("replicate") or 1)
+        except (TypeError, ValueError):
+            replicas[job] = 1
+        for t in tags:
+            if str(t).startswith("host:"):
+                host_users.setdefault(t, []).append(job)
+        for i, step in enumerate(spec.get("steps") or []):
+            act = action_of(step)
+            a = args_of(step)
+            where = step_label(job, i, step)
+            if act in DEPRECATED:
+                warnings.append(f"{where}: `{act}` is deprecated; use `{DEPRECATED[act]}`")
+            if act in SHELL_ACTIONS:
+                script = a.get("run") or a.get("command") or ""
+                if (a.get("shell") or "bash") in BASH_SHELLS:
+                    rc, err = bash_n(script)
+                    if rc != 0:
+                        errors.append(f"{where}: bash -n: {err}")
+                if "{{" in script:
+                    warnings.append(f"{where}: `{{{{` reaches the shell verbatim")
+                for name in sorted(set(LEFTOVER.findall(script))):
+                    warnings.append(f"{where}: `{{{name}}}` left after interpolation")
+            elif act.endswith("barrier"):
+                name = a.get("name")
+                barriers.setdefault(name, set()).add(job)
+                if "timeout" not in a:
+                    infos.append(f"{where}: barrier `{name}` has no timeout (waits until "
+                                 "released or a peer's run ends)")
+            elif act.endswith("upload-artifact") or act == "upload_artifact":
+                if "name" in a:
+                    warnings.append(f"{where}: upload `name = {a['name']!r}` renames the artifact")
+
+    for name, jobs in sorted(barriers.items(), key=lambda kv: str(kv[0])):
+        participants = sum(replicas.get(j, 1) for j in jobs)
+        if participants < 2 and len(rendered.get("jobs") or {}) > 1:
+            errors.append(f"barrier `{name}` is used only by job {', '.join(sorted(jobs))}")
+    for tag, jobs in sorted(host_users.items()):
+        if sum(replicas.get(j, 1) for j in jobs) > 1:
+            errors.append(f"jobs {', '.join(jobs)} (counting replicas) all require `{tag}`: "
+                          "one host cannot run two jobs of one experiment, so it never starts")
+
+    print(f"spec: {rendered.get('name', '?')} "
+          f"({len(rendered.get('jobs') or {})} jobs)")
+    for kind, items in (("error", errors), ("warning", warnings), ("info", infos)):
+        for item in items:
+            print(f"{kind}: {item}")
+    if not (errors or warnings or infos):
+        print("no findings")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

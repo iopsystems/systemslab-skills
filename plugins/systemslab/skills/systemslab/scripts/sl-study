@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Set up and submit a SystemsLab study: one context, many arms, a ledger.
+
+usage:
+  sl-study new DIR --name NAME --description-file FILE
+               [--upload FILE ...] [--src REPO] [--allow-dirty]
+               [--workspace SLUG | --no-workspace]
+  sl-study submit DIR SPEC ARMS.json [-p KEY=VALUE ...] [--reps N]
+               [--order fixed|rotate|shuffle] [--seed N] [--priority N]
+               [--skip-done] [--dry-run]
+  sl-study status DIR
+
+`new` creates the context with its description, uploads inputs to it before
+anything is submitted, and writes DIR/study.json (instance URL, context id,
+uploaded artifact names and ids). It needs SYSTEMSLAB_URL set, so the study
+records which instance it is on; `submit` and `status` then pass that URL to
+every command, whatever the environment says.
+
+`--src REPO` uploads `git archive HEAD` of REPO as `src-<sha12>.tgz` and
+records the sha. It refuses a tree with uncommitted changes unless
+`--allow-dirty`, since the archive would not contain them.
+
+`submit` submits one experiment per (repetition, arm) into the context, each
+with `-p KEY=VALUE` for every key of the arm except `label`. ARMS.json is a
+JSON array of flat objects; `label` names the arm (default: the params
+joined). `-p` sets a parameter for every arm (an arm's own value wins), for
+example the name of the source archive `new` uploaded. Each repetition runs every arm; `--order rotate` shifts the order
+by one per repetition, `--order shuffle` shuffles it per repetition with
+`--seed` (recorded in study.json). Every submission is appended to
+DIR/submitted.tsv (rep, label, experiment id, params) as soon as it returns,
+so a later session can resume with `--skip-done` or score the runs. It
+refuses when SYSTEMSLAB_URL is set to a URL other than the one recorded at
+`new`.
+
+`status` prints the state of every submitted experiment.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sl_common as sl  # noqa: E402
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+LEDGER_HEADER = ["rep", "label", "experiment", "params"]
+
+
+def first_uuid(text, what):
+    m = UUID.search(text)
+    if not m:
+        raise sl.CliError(f"no id in the output of {what}: {text.strip()[:200]!r}")
+    return m.group(0)
+
+
+def load_study(d):
+    path = os.path.join(d, "study.json")
+    if not os.path.exists(path):
+        raise sl.CliError(f"{path} does not exist; run `sl-study new` first")
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def save_study(d, study):
+    with open(os.path.join(d, "study.json"), "w") as fh:
+        json.dump(study, fh, indent=2)
+        fh.write("\n")
+
+
+def check_instance(study):
+    sl.pin_study_instance(study, "sl-study")
+
+
+def git_archive(repo, allow_dirty, outdir):
+    def git(*a):
+        return subprocess.run(["git", "-C", repo] + list(a), check=True,
+                              stdout=subprocess.PIPE, text=True).stdout.strip()
+    sha = git("rev-parse", "HEAD")
+    dirty = git("status", "--porcelain", "--untracked-files=no")
+    if dirty and not allow_dirty:
+        raise sl.CliError(f"{repo} has uncommitted changes, which `git archive HEAD` "
+                          "leaves out; commit them or pass --allow-dirty")
+    path = os.path.join(outdir, f"src-{sha[:12]}.tgz")
+    subprocess.run(["git", "-C", repo, "archive", "--format=tar.gz", "-o",
+                    os.path.abspath(path), "HEAD"], check=True)
+    return path, sha
+
+
+def cmd_new(a):
+    os.makedirs(a.dir, exist_ok=True)
+    if os.path.exists(os.path.join(a.dir, "study.json")):
+        raise sl.CliError(f"{a.dir}/study.json exists; use a new directory per study")
+    if not sl.instance_url():
+        raise sl.CliError("set SYSTEMSLAB_URL to the instance this study belongs on")
+    sl.URL_OVERRIDE = sl.instance_url()
+    with open(a.description_file) as fh:
+        if len(fh.read().strip()) < 40:
+            raise sl.CliError("the description is nearly empty; write the question, "
+                              "what varies, the baseline and the prediction first")
+    args = ["context", "new", "--name", a.name, "--description-file",
+            a.description_file, "--output-format", "short"]
+    if a.workspace:
+        args += ["--workspace", a.workspace]
+    if a.no_workspace:
+        args.append("--no-workspace")
+    ctx = first_uuid(sl.run(args), "context new")
+    study = {"url": sl.instance_url(), "context": ctx, "name": a.name, "uploads": []}
+    save_study(a.dir, study)
+    print(f"context {ctx}")
+
+    files = list(a.upload or [])
+    tmp = tempfile.mkdtemp(prefix="sl-study-")
+    if a.src:
+        path, sha = git_archive(a.src, a.allow_dirty, tmp)
+        study["src_sha"] = sha
+        files.append(path)
+    for f in files:
+        out = sl.run(["artifact", "upload", f, "--context", ctx,
+                      "--output-format", "short"])
+        art = first_uuid(out, f"artifact upload {f}")
+        study["uploads"].append({"name": os.path.basename(f), "id": art})
+        print(f"uploaded {os.path.basename(f)} as {art}")
+        save_study(a.dir, study)
+    return 0
+
+
+def read_ledger(path):
+    return sl.read_tsv(path) if os.path.exists(path) else []
+
+
+def cmd_submit(a):
+    study = load_study(a.dir)
+    check_instance(study)
+    with open(a.arms) as fh:
+        arms = json.load(fh)
+    if not isinstance(arms, list) or not arms:
+        raise sl.CliError(f"{a.arms} must be a non-empty JSON array of objects")
+    for arm in arms:
+        if "label" not in arm:
+            arm["label"] = ",".join(f"{k}={v}" for k, v in sorted(arm.items()))
+    common = {}
+    for p in a.param:
+        if "=" not in p:
+            raise sl.CliError(f"-p {p!r} is not KEY=VALUE")
+        k, v = p.split("=", 1)
+        common[k] = v
+    labels = [arm["label"] for arm in arms]
+    if len(set(labels)) != len(labels):
+        raise sl.CliError("arm labels must be unique")
+
+    seed = a.seed if a.seed is not None else random.SystemRandom().randrange(2**31)
+    rng = random.Random(seed)
+    plan = []
+    for rep in range(a.reps):
+        order = list(arms)
+        if a.order == "rotate":
+            k = rep % len(order)
+            order = order[k:] + order[:k]
+        elif a.order == "shuffle":
+            rng.shuffle(order)
+        plan += [(rep, arm) for arm in order]
+
+    ledger_path = os.path.join(a.dir, "submitted.tsv")
+    done = {(r["rep"], r["label"]) for r in read_ledger(ledger_path)}
+    if done and not a.skip_done and not a.dry_run:
+        raise sl.CliError(f"{ledger_path} already has {len(done)} submissions; pass "
+                          "--skip-done to resume, or use a new study directory")
+    if not a.dry_run:
+        study.setdefault("submits", []).append(
+            {"spec": a.spec, "arms": a.arms, "params": common, "reps": a.reps, "order": a.order,
+             "seed": seed, "priority": a.priority})
+        save_study(a.dir, study)
+    new_ledger = not os.path.exists(ledger_path)
+    print(f"context {study['context']}: {len(plan)} submissions, order {a.order}, "
+          f"seed {seed}")
+    for rep, arm in plan:
+        if (str(rep), arm["label"]) in done:
+            continue
+        params = dict(common)
+        params.update({k: str(v) for k, v in arm.items() if k != "label"})
+        args = ["submit", a.spec, "--context", study["context"],
+                "--output-format", "short"]
+        for k, v in params.items():
+            args += ["-p", f"{k}={v}"]
+        if a.priority is not None:
+            args += ["--priority", str(a.priority)]
+        if a.dry_run:
+            print("dry-run: systemslab " + " ".join(args))
+            continue
+        exp = first_uuid(sl.run(args), f"submit {arm['label']}")
+        with open(ledger_path, "a") as fh:
+            if new_ledger:
+                fh.write("\t".join(LEDGER_HEADER) + "\n")
+                new_ledger = False
+            fh.write(f"{rep}\t{arm['label']}\t{exp}\t{json.dumps(params)}\n")
+        print(f"rep {rep} {arm['label']}: {exp}", flush=True)
+    return 0
+
+
+def cmd_status(a):
+    study = load_study(a.dir)
+    check_instance(study)
+    rows = read_ledger(os.path.join(a.dir, "submitted.tsv"))
+    counts = {}
+    for r in rows:
+        state = sl.experiment(r["experiment"]).get("state", "?")
+        counts[state] = counts.get(state, 0) + 1
+        print(f"{r['rep']}\t{r['label']}\t{r['experiment']}\t{state}")
+    print("totals: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="sl-study", description=__doc__.split("\n")[1])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new")
+    n.add_argument("dir")
+    n.add_argument("--name", required=True)
+    n.add_argument("--description-file", required=True)
+    n.add_argument("--upload", action="append")
+    n.add_argument("--src")
+    n.add_argument("--allow-dirty", action="store_true")
+    g = n.add_mutually_exclusive_group()
+    g.add_argument("--workspace")
+    g.add_argument("--no-workspace", action="store_true")
+    s = sub.add_parser("submit")
+    s.add_argument("dir")
+    s.add_argument("spec")
+    s.add_argument("arms")
+    s.add_argument("-p", "--param", action="append", default=[])
+    s.add_argument("--reps", type=int, default=1)
+    s.add_argument("--order", choices=["fixed", "rotate", "shuffle"], default="shuffle")
+    s.add_argument("--seed", type=int)
+    s.add_argument("--priority", type=int)
+    s.add_argument("--skip-done", action="store_true")
+    s.add_argument("--dry-run", action="store_true")
+    st = sub.add_parser("status")
+    st.add_argument("dir")
+    a = ap.parse_args()
+
+    sl.announce_instance("sl-study")
+    try:
+        return {"new": cmd_new, "submit": cmd_submit, "status": cmd_status}[a.cmd](a)
+    except (sl.CliError, subprocess.CalledProcessError, OSError, ValueError) as e:
+        print(f"sl-study: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,24 @@
+# Script tests against a fake CLI. Tests that need the real `systemslab` CLI
+# (sl-preflight's evaluate step) skip themselves when it is not on PATH.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s plugins/systemslab/skills/systemslab/scripts -p 'test_*.py' -v

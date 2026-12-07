@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Collect a SystemsLab study's results into one table.
+
+usage: sl-collect (--study DIR | --context CTX | ID ...) [--out DIR]
+                  [--prefix WORD] [--artifacts REGEX] [--metric KEY ...]
+                  [--group-by KEY] [--baseline LABEL] [--control LABEL]
+
+For every experiment it records the state and reads `RESULT key=value ...`
+lines (`--prefix` changes the word) from the job's stdout (`systemslab logs --source stdout`, so the
+`set -x` trace that echoes the same text is not counted). With
+`--artifacts REGEX` it also downloads matching artifacts into
+OUT/<experiment id>/, once: an experiment directory that already exists is
+not fetched again.
+
+Writes OUT/results.tsv (one row per RESULT line: label, rep, experiment,
+state, job, then every key) and prints, for each `--metric`, per label: n,
+median, min, max. An experiment that did not succeed, or that printed no
+RESULT line, is listed as such and contributes no value: a missing number is
+not a zero.
+
+With `--baseline LABEL`, each label's median is also given as a ratio to the
+baseline's. With `--control LABEL` (a second arm identical to the baseline),
+the floor is |control/baseline - 1|; a difference inside it is reported as
+"within floor".
+
+Labels and reps come from the study's submitted.tsv; with `--context` or
+ids, the label is the experiment name. `--group-by KEY` groups by a key of
+the RESULT lines instead (for example `arm` when one job runs several arms
+in rounds); `--baseline` and `--control` then name values of that key.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import statistics
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sl_common as sl  # noqa: E402
+
+
+def parse_result(line, prefix="RESULT"):
+    """`RESULT a=1 b=x` -> {'a': '1', 'b': 'x'}; None if not a RESULT line."""
+    if not line.startswith(prefix + " "):
+        return None
+    out = {}
+    rest = line[len(prefix):]
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split()
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def results_for(exp_id, prefix):
+    """(job, fields) for each RESULT line on stdout, all jobs."""
+    notes = []
+    text = sl.run(["logs", "--experiment", exp_id, "--source", "stdout",
+                   "--grep", prefix], stderr_sink=notes)
+    # `systemslab logs` exits 0 even when fetching one job's log failed.
+    errors = [n for n in notes if n.lower().startswith("error")]
+    if errors:
+        raise sl.CliError("; ".join(errors))
+    rows = []
+    for raw in text.splitlines():
+        job, sep, line = raw.partition(" | ")
+        if not sep:
+            job, line = "", raw
+        fields = parse_result(line.strip(), prefix)
+        if fields is not None:
+            rows.append((job.strip(), fields))
+    return rows
+
+
+def as_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("ids", nargs="*")
+    ap.add_argument("--study")
+    ap.add_argument("--context")
+    ap.add_argument("--out")
+    ap.add_argument("--prefix", default="RESULT")
+    ap.add_argument("--group-by", help="group by this RESULT key instead of the label")
+    ap.add_argument("--artifacts", help="download artifacts whose name matches")
+    ap.add_argument("--metric", action="append", default=[])
+    ap.add_argument("--baseline")
+    ap.add_argument("--control")
+    a = ap.parse_args()
+
+    sl.announce_instance("sl-collect")
+    plan = []  # (label, rep, experiment id)
+    try:
+        if a.study:
+            study_json = os.path.join(a.study, "study.json")
+            if os.path.exists(study_json):  # absent for a hand-written ledger
+                with open(study_json) as fh:
+                    sl.pin_study_instance(json.load(fh), "sl-collect")
+            for r in sl.read_tsv(os.path.join(a.study, "submitted.tsv")):
+                plan.append((r["label"], r["rep"], r["experiment"]))
+        if a.context:
+            plan += [(None, "", i) for i in sl.context_experiment_ids(a.context)]
+        plan += [(None, "", i) for i in a.ids]
+    except (OSError, ValueError, sl.CliError) as e:
+        print(f"sl-collect: {e}", file=sys.stderr)
+        return 2
+    if not plan:
+        print("sl-collect: nothing to collect", file=sys.stderr)
+        return 2
+    out = a.out or a.study or "."
+    os.makedirs(out, exist_ok=True)
+
+    rows, keys, missing, labels = [], [], [], []
+    states = {}
+    for label, rep, exp_id in plan:
+        try:
+            exp = sl.experiment(exp_id)
+        except sl.CliError as e:
+            missing.append(f"{exp_id}: {e}")
+            continue
+        state = exp.get("state", "?")
+        label = label or exp.get("name", exp_id)
+        if label not in labels:
+            labels.append(label)
+        states[state] = states.get(state, 0) + 1
+        if a.artifacts and state in sl.TERMINAL:
+            dest = os.path.join(out, exp_id)
+            if not os.path.isdir(dest):
+                sl.run(["artifact", "download-all", exp_id, "-o", out,
+                        "--uuid-folder-names", "--name", a.artifacts], check=False)
+        if state != "success":
+            missing.append(f"{label} rep {rep} {exp_id}: state {state}")
+            continue
+        try:
+            found = results_for(exp_id, a.prefix)
+        except sl.CliError as e:
+            missing.append(f"{label} rep {rep} {exp_id}: logs fetch failed: {e}")
+            continue
+        if not found:
+            missing.append(f"{label} rep {rep} {exp_id}: no {a.prefix} line on stdout")
+        for job, fields in found:
+            for k in fields:
+                if k not in keys:
+                    keys.append(k)
+            rows.append({"label": label, "rep": rep, "experiment": exp_id,
+                         "state": state, "job": job, **fields})
+
+    path = os.path.join(out, "results.tsv")
+    with open(path, "w") as fh:
+        cols = ["label", "rep", "experiment", "state", "job"] + keys
+        fh.write("\t".join(cols) + "\n")
+        for r in rows:
+            fh.write("\t".join(str(r.get(c, "")) for c in cols) + "\n")
+    print(f"experiments: {len(plan)} ("
+          + ", ".join(f"{k} {v}" for k, v in sorted(states.items())) + ")")
+    print(f"wrote {path}: {len(rows)} result rows")
+    for m in missing:
+        print(f"no value: {m}")
+
+    group = a.group_by or "label"
+    if a.group_by:
+        labels = []
+        for r in rows:
+            g = r.get(group, "")
+            if g not in labels:
+                labels.append(g)
+    for metric in a.metric:
+        print(f"\n{metric}")
+        med = {}
+        print(f"{group}\tn\tmedian\tmin\tmax")
+        for label in labels:
+            vals = [as_float(r.get(metric)) for r in rows if r.get(group, "") == label]
+            vals = [v for v in vals if v is not None]
+            if not vals:
+                print(f"{label}\t0\t-\t-\t-")
+                continue
+            med[label] = statistics.median(vals)
+            print(f"{label}\t{len(vals)}\t{med[label]:.6g}\t{min(vals):.6g}\t{max(vals):.6g}")
+        base = med.get(a.baseline) if a.baseline else None
+        if a.baseline and base is None:
+            print(f"baseline {a.baseline!r} has no value for {metric}")
+            continue
+        if base is not None and base <= 0:
+            print(f"baseline {a.baseline!r} median is {base:g}; ratios need a positive baseline")
+            continue
+        if base:
+            floor = None
+            if a.control in med:
+                floor = abs(med[a.control] / base - 1)
+                print(f"A-vs-A floor ({a.control} vs {a.baseline}): {floor:.2%}")
+            elif a.control:
+                print(f"control {a.control!r} has no value; no floor, so no verdict")
+            for label in labels:
+                if label not in med or label in (a.baseline, a.control):
+                    continue
+                d = med[label] / base - 1
+                verdict = ""
+                if floor is not None:
+                    verdict = "  within floor" if abs(d) <= floor else "  outside floor"
+                print(f"{label} / {a.baseline}: {med[label] / base:.4f} ({d:+.2%}){verdict}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

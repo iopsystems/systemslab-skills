@@ -1,0 +1,52 @@
+# One job: run the work, keep its output whether or not it passed, report a
+# verdict. Replace the tag and the work; keep the status-file shape.
+#
+#   systemslab submit verdict.toml --context "$CTX" -p ARM=baseline
+name = "verdict-{ARM}"
+
+[params]
+ARM = "baseline"
+DURATION = "60"
+
+[[jobs]]
+name = "work"
+tags = ["<tag>"]
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "record the host and the build"
+run = '''
+mkdir -p out
+{ date -u +%FT%TZ; uname -a; nproc; free -g; } | tee out/host.txt
+'''
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "run {ARM}"
+run = '''
+set +e
+echo 1 > out/status
+echo "-- start {ARM} $(date -u +%FT%TZ)"
+{
+  timeout --kill-after=60 $(( {DURATION} + 300 )) ./run-benchmark --duration {DURATION} > out/bench.txt
+  echo $? > out/status
+} 2>&1 | tee out/work.log
+# One line per measurement, read by sl-collect. Print it only from a
+# finished, valid run, so a missing value never looks like a zero.
+if [ "$(cat out/status)" = 0 ]; then
+  echo "RESULT arm={ARM} tput=$(awk '/throughput/ {print $2}' out/bench.txt)"
+fi
+echo "-- end {ARM} $(date -u +%FT%TZ) status $(cat out/status)"
+tar czf out-{ARM}.tgz out
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "out-{ARM}.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/shell"
+label = "re-raise the work's status"
+run = 'rc=$(cat out/status); echo "work exited $rc"; exit "$rc"'
