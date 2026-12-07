@@ -12,18 +12,14 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    # A container instead of setup-python: runner images drop old Python
+    # versions, and 3.9 is the oldest the scripts support.
+    container: python:${{ matrix.python }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # 3.9 is the oldest version the scripts support; newer runner
-          # images do not offer it.
-          - { python: "3.9", os: ubuntu-22.04 }
-          - { python: "3.13", os: ubuntu-latest }
+        python: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s plugins/systemslab/skills/systemslab/scripts -p 'test_*.py' -v

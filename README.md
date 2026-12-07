@@ -20,7 +20,11 @@ also use. They need Python 3.9 or later and the `systemslab` CLI on `PATH`:
 | `sl-study new / submit / status` | Creates a described context with staged inputs, submits arms with a ledger, resumes. |
 | `sl-collect` | Reads `RESULT key=value` lines from job stdout into a TSV, with medians, ratios to a baseline and an A-vs-A floor. |
 
-Tests: `python3 -m unittest discover -s plugins/systemslab/skills/systemslab/scripts -p 'test_*.py'`.
+Tests:
+
+```sh
+python3 -m unittest discover -s plugins/systemslab/skills/systemslab/scripts -p 'test_*.py'
+```
 
 ## Install
 
@@ -31,9 +35,11 @@ claude plugin marketplace add iopsystems/systemslab-skills
 claude plugin install systemslab@systemslab
 ```
 
+While this repository is private, the install needs read access to it.
 The skills are then available as `systemslab:systemslab`,
 `systemslab:systemslab-study` and `systemslab:systemslab-metrics`, and are
-chosen automatically from their descriptions. `claude plugin marketplace update systemslab` picks up changes.
+chosen automatically from their descriptions.
+`claude plugin marketplace update systemslab` picks up changes.
 
 Codex reads user skills from `~/.agents/skills`. Clone this repository and
 link the skill directories:
