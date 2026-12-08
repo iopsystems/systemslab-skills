@@ -4,5 +4,6 @@
   "author": {
     "name": "IOP Systems"
   },
-  "repository": "https://github.com/iopsystems/systemslab-skills"
+  "repository": "https://github.com/iopsystems/systemslab-skills",
+  "license": "MIT OR Apache-2.0"
 }

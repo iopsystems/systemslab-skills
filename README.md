@@ -34,8 +34,6 @@ Claude Code, from any directory:
 claude plugin marketplace add iopsystems/systemslab-skills
 claude plugin install systemslab@systemslab
 ```
-
-While this repository is private, the install needs read access to it.
 The skills are then available as `systemslab:systemslab`,
 `systemslab:systemslab-study` and `systemslab:systemslab-metrics`, and are
 chosen automatically from their descriptions.
@@ -70,3 +68,10 @@ The skills refer to each other's files with relative paths
   `plugins/systemslab/skills/systemslab/templates/`, after changing a script
   or a template. CI runs the tests on Python 3.9 and 3.13; the ones that need
   the `systemslab` CLI skip there.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE)
+or the [MIT license](LICENSE-MIT), at your option. Unless you state
+otherwise, any contribution you submit for inclusion in this repository is
+dual-licensed the same way, without additional terms.
